@@ -182,7 +182,8 @@ and the cost of each job.
 - **GitHub reviews:** act on the comments people and bots leave on the PR, reply
   on each thread and ask for review again.
 - **CI in the gate:** a red GitHub check goes back to the builder.
-- **Merge queue:** `/factory merge` merges the PRs you name, in order.
+- **Merge queue:** `/factory merge` merges the PRs you name, in order. On a
+  branch with a GitHub merge queue, it adds them to that queue and watches them.
 - **Blocked jobs:** a job that waits on another issue is parked and resumes when
   that issue closes.
 - **Stacked PRs** for work that builds on an open PR.

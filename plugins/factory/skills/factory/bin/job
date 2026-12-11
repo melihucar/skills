@@ -27,9 +27,10 @@ Usage:
                                  base and retargeted its PR: record that it now sits on the base
   job mergeq                     the merge queue (`/factory merge`): what is queued, merged or stopped
   job mergeq add <n>...          queue PRs (by PR number, or an issue's job) to be merged, in order
-  job mergeq remove <n>...       take them out of the queue
+  job mergeq remove <n>...       take them out of the queue (and out of GitHub's merge queue)
   job mergeq run                 merge the queue, one PR at a time; waits for reviews and checks, and exits
-                                 when one is merged or stopped. Run it in the background; safe to rerun
+                                 when one is merged or stopped. Run it in the background; safe to rerun.
+                                 A base with a GitHub merge queue gets the PR added to it, then watched
   job agents <job> <json>        record the routed agent set (called by route)
   job step-up <job>              after a failed round (gate FAIL or triage FIX), move the builder one model
                                  up config.json's builder_step_up; prints the model to spawn the new builder on
@@ -1386,7 +1387,9 @@ def advance(job, stage):
         label("issue", job["issue"], add=LABELS["needs_human"])
     elif stage == "needs-human":
         approved = first_line(d / "decision.md") == "APPROVE" and old == "merging"
-        title = ("### Factory: approved, ready for your review and merge" if approved
+        queued = job.pop("merging_in_queue", False)  # set by cmd_merge, never saved
+        title = ("### Factory: approved, merging through the merge queue" if queued
+                 else "### Factory: approved, ready for your review and merge" if approved
                  else "### Factory: needs a human")
         body = f"{title}\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
         note = stack_note(job) if job["pr"] else None
@@ -1395,11 +1398,13 @@ def advance(job, stage):
         if job["pr"]:
             if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
                 gh("pr", "ready", str(job["pr"]))
-            request_reviewers(job)
+            if not queued:  # cmd_merge asked them already
+                request_reviewers(job)
             comment("pr", job["pr"], body)
         else:
             comment("issue", job["issue"], body)
-        label("issue", job["issue"], add=LABELS["needs_human"])
+        if not queued:
+            label("issue", job["issue"], add=LABELS["needs_human"])
 
     if old == "blocked":
         set_blocked_label(job, False)
@@ -1622,9 +1627,24 @@ def cmd_merge(job):
         if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
             gh("pr", "ready", str(job["pr"]))
         request_reviewers(job)
-        gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}")
+        queued_base = github_queue(job["pr"])["isMergeQueueEnabled"]
+        if not queued_base:
+            gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}")
     except Refused as e:
         return fail(f"The merge failed:\n\n```\n{e}\n```")
+    if queued_base:
+        # The merge happens later, once the checks pass: `job mergeq run` adds the PR to GitHub's
+        # queue and watches it. Until it has merged, the branch stays.
+        try:
+            cmd_mergeq_add([job["pr"]], approved_head=git(job, "rev-parse", "HEAD").stdout.strip())
+            job["merging_in_queue"] = True
+        except SystemExit:  # it said why; the PR goes to a person, as in a repo that merges by hand
+            pass
+        queued = job.get("merging_in_queue")
+        save(advance(sync(job), "needs-human"))
+        print(f"{job['id']}: approved; {base} has a merge queue, so run `job mergeq run` to merge PR #{job['pr']}"
+              if queued else f"{job['id']}: approved; PR #{job['pr']} couldn't be queued, so it needs a human")
+        return
     delete_merged_branch(job)
     save(advance(sync(job), "merged"))
     print(f"{job['id']}: merged PR #{job['pr']}")
@@ -1796,6 +1816,31 @@ class Stop(Exception):
     """This PR can't be merged without someone doing something; the message says why."""
 
 
+# GitHub's own merge queue. `gh pr view --json` has no field for it, so these go through GraphQL.
+QUEUE_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    id state isMergeQueueEnabled isInMergeQueue
+    mergeQueueEntry { state position }
+    timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+      nodes { ... on RemovedFromMergeQueueEvent { reason } } } } } }"""
+ENQUEUE = """mutation($id: ID!, $head: GitObjectID!) {
+  enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { position } } }"""
+DEQUEUE = """mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }"""
+
+
+def github_queue(number):
+    """Where a PR stands with GitHub's merge queue: whether its base has one (isMergeQueueEnabled),
+    whether the PR is in it (isInMergeQueue, mergeQueueEntry), and why it last left (timelineItems)."""
+    owner, name = repo_slug().split("/")
+    data = gh_json("api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}",
+                   "-f", f"query={QUEUE_QUERY}")
+    return data["data"]["repository"]["pullRequest"]
+
+
+def leave_github_queue(on_github):
+    gh("api", "graphql", "-f", f"id={on_github['id']}", "-f", f"query={DEQUEUE}")
+
+
 def read_merge_queue():
     return json.loads(MERGE_QUEUE.read_text()) if MERGE_QUEUE.exists() else []
 
@@ -1846,7 +1891,9 @@ def find_pr(n):
     return pr, job
 
 
-def cmd_mergeq_add(numbers):
+def cmd_mergeq_add(numbers, approved_head=None):
+    """Queue PRs. `approved_head` is set by an auto-merge, which covers that commit only; a PR
+    added by hand merges whatever is on its branch."""
     failed = False
     for n in numbers:
         try:
@@ -1859,24 +1906,57 @@ def cmd_mergeq_add(numbers):
         with merge_queue() as q:
             waiting = [e["pr"] for e in q if e["state"] == "queued"]
             if pr in waiting:
+                entry = next(e for e in q if e["pr"] == pr and e["state"] == "queued")
+                if not approved_head:
+                    entry.pop("approved_head", None)
+                elif "approved_head" in entry:  # approved again; one added by hand stays unrestricted
+                    entry["approved_head"] = approved_head
                 print(f"{name}: already queued, position {waiting.index(pr) + 1}")
                 continue
             # A PR that was stopped or merged before starts over, at the end of the line.
             q[:] = [e for e in q if e["pr"] != pr]
             q.append({"pr": pr, "issue": job and job["issue"], "job": job and job["id"], "added": now(),
-                      "state": "queued", "note": ""})
+                      "state": "queued", "note": "",
+                      **({"approved_head": approved_head} if approved_head else {})})
             print(f"{name}: queued, position {len(waiting) + 1}")
     if failed:
         sys.exit(1)
 
 
 def cmd_mergeq_remove(numbers):
+    failed = False
     for n in numbers:
         with merge_queue() as q:
-            gone = [e for e in q if n in (e["pr"], e["issue"])]
-            q[:] = [e for e in q if e not in gone]
-        print("\n".join(f"PR #{e['pr']}: removed from the merge queue ({e['state']})" for e in gone)
-              or f"#{n} isn't in the merge queue")
+            found = [(e, e["state"]) for e in q if n in (e["pr"], e["issue"])]
+            # Held first, so the processor can't add it to GitHub's queue while it is taken out.
+            for e, was in found:
+                if was == "queued":
+                    e["state"], e["note"], e["removing"] = "stopped", "being removed", True
+        if not found:
+            print(f"#{n} isn't in the merge queue")
+        for e, was in found:
+            pr, key = e["pr"], (e["pr"], e["added"])
+            try:
+                if was != "merged":
+                    on_github = github_queue(pr)
+                    if on_github["isInMergeQueue"]:
+                        leave_github_queue(on_github)
+                        print(f"PR #{pr}: taken out of GitHub's merge queue")
+            except Refused as err:
+                # The entry stays, so running this again tries again.
+                note = f"removal failed, so it may still merge; run `job mergeq remove {pr}` again"
+                with merge_queue() as q:
+                    for other in q:
+                        if (other["pr"], other["added"]) == key:
+                            other["note"] = note
+                print(f"PR #{pr}: {note}: {err}")
+                failed = True
+                continue
+            with merge_queue() as q:
+                q[:] = [other for other in q if (other["pr"], other["added"]) != key]
+            print(f"PR #{pr}: removed from the merge queue ({was})")
+    if failed:
+        sys.exit(1)
 
 
 def cmd_mergeq_list():
@@ -2019,6 +2099,10 @@ def update_branch(entry, view, job):
             raise Stop(f"the factory couldn't update the branch: {outcome.removeprefix('skipped: ')}")
         if not outcome.startswith("merged"):
             return "wait", f"{outcome}; waiting for GitHub to agree"
+        # The approval carries over to the factory's own merge of the base, if it was made on the
+        # approved commit (`refresh` first picks up whatever someone else pushed).
+        if entry.get("approved_head") == git(job, "rev-parse", "HEAD^1").stdout.strip():
+            entry["approved_head"] = git(job, "rev-parse", "HEAD").stdout.strip()
     elif conflicting:
         raise Stop(f"it conflicts with {BASE}; someone has to resolve that on the branch")
     else:
@@ -2040,25 +2124,62 @@ def merge_step(entry):
     jobs = {j["id"]: j for j in all_jobs()}
     job = next((j for j in reversed(list(jobs.values())) if j["pr"] == pr), jobs.get(entry["job"]))
     if view["state"] == "MERGED":
-        if job and job["stage"] not in TERMINAL:
-            save(advance(sync(job), "merged"))
-        return "merged", "merged on GitHub"
+        return merged_on_github(entry, job)
     if view["state"] != "OPEN":
+        entry["in_queue"] = False
         raise Stop("the PR was closed without merging")
+    on_github = github_queue(pr)
+    if on_github["state"] == "MERGED":  # merged between the two reads
+        return merged_on_github(entry, job)
+    entry["in_queue"] = on_github["isInMergeQueue"]
+
+    # Reasons the PR must not merge now. One already in GitHub's queue is taken out first.
     stage = job["stage"] if job else None
+    stop = hold = None
     if stage in {"blocked", "needs-info", "awaiting-approval", "rejected"}:
-        raise Stop(f"its job {job['id']} is {stage}")
-    if stage and stage not in {"needs-human", "merged"}:
-        return "wait", f"job {job['id']} is still in {stage}; it merges once the factory hands the PR over"
-    if view["reviewDecision"] == "CHANGES_REQUESTED":
-        raise Stop("a reviewer requested changes"
-                   + (f". Next: `/factory run` triages the review on {job['id']}, then add it again" if job else ""))
+        stop = f"its job {job['id']} is {stage}"
+    elif stage and stage not in {"needs-human", "merged"}:
+        hold = f"job {job['id']} is still in {stage}; it merges once the factory hands the PR over"
+    elif (approved := entry.get("approved_head")) and view["headRefOid"] != approved:
+        # An auto-merge covers the commit that was reviewed and gated, nothing newer
+        if run(["git", "merge-base", "--is-ancestor", view["headRefOid"], approved], check=False).returncode == 0:
+            hold = "waiting for GitHub to show the pushed branch"
+        else:
+            stop = (f"the branch changed after the factory approved it. Next: look at the new commits, "
+                    f"then `job mergeq add {pr}` to merge what is there now")
+    elif view["reviewDecision"] == "CHANGES_REQUESTED":
+        stop = ("a reviewer requested changes"
+                + (f". Next: `/factory run` triages the review on {job['id']}, then add it again" if job else ""))
+    if stop or hold:
+        if on_github["isInMergeQueue"]:
+            leave_github_queue(on_github)
+            entry["in_queue"] = False
+        entry.pop("enqueued", None)
+        if stop:
+            raise Stop(stop)
+        return "wait", hold
+
+    if on_github["isInMergeQueue"]:
+        entry["enqueued"] = True
+        entry.pop("left_queue", None)
+        entry.pop("merge_failures", None)
+        place = on_github["mergeQueueEntry"] or {}
+        return "wait", (f"in GitHub's merge queue, position {place.get('position', '?')} "
+                        f"({(place.get('state') or 'queued').lower().replace('_', ' ')})")
+    if entry.get("enqueued"):
+        # GitHub can show a PR outside the queue a moment before it shows it merged: look twice.
+        entry["left_queue"] = entry.get("left_queue", 0) + 1
+        if entry["left_queue"] < 2:
+            return "wait", "no longer in GitHub's merge queue; checking whether it merged"
+        left = on_github["timelineItems"]["nodes"]
+        why = (left[-1].get("reason") if left else None) or "no reason given"
+        raise Stop(f"it left GitHub's merge queue without merging ({why}). Fix that, then add it again")
 
     parent = stack_parent(view, job, jobs)
     if parent:
         n = parent["number"]
         if parent["state"] == "OPEN":
-            theirs = next((e["state"] for e in read_merge_queue() if e["pr"] == n), None)
+            theirs = next((e["state"] for e in read_merge_queue() if e["pr"] == n and not e.get("removing")), None)
             if theirs == "stopped":
                 raise Stop(f"its parent PR #{n} was stopped, so this one can't merge")
             if theirs == "queued":
@@ -2082,8 +2203,11 @@ def merge_step(entry):
     if failed:
         raise Stop(f"failed check(s) on {head[:7]}: {', '.join(failed)}"
                    + (f". Next: give {job['id']} feedback, or re-run the check, then add it again" if job else ""))
-    behind = status == "BEHIND" or (rules["strict"] and int(gh(
-        "api", f"repos/{repo_slug()}/compare/{url_quote(BASE, safe='')}...{head}", "--jq", ".behind_by")) > 0)
+    # A merge queue tests each PR on the latest base itself, and the push of a branch update could
+    # dismiss approvals, so with one only a conflict makes the factory touch the branch.
+    queued_base = on_github["isMergeQueueEnabled"]
+    behind = not queued_base and (status == "BEHIND" or (rules["strict"] and int(gh(
+        "api", f"repos/{repo_slug()}/compare/{url_quote(BASE, safe='')}...{head}", "--jq", ".behind_by")) > 0))
     if behind or view["mergeable"] == "CONFLICTING":
         return update_branch(entry, view, job)
 
@@ -2103,15 +2227,26 @@ def merge_step(entry):
             entry["head_seen"] = [head, time.time()]
         if time.time() - entry["head_seen"][1] < 2 * CONFIG["merge_poll_seconds"]:
             return "wait", "no required checks configured; giving checks time to appear"
-    if status not in {"CLEAN", "HAS_HOOKS", "UNSTABLE"}:
+    # BLOCKED doesn't say whether a merge queue would take the PR, so with one, ask the queue.
+    blocked = queued_base and status == "BLOCKED"
+    if not blocked and status not in {"CLEAN", "HAS_HOOKS", "UNSTABLE"} | ({"BEHIND"} if queued_base else set()):
         return "wait", (f"GitHub doesn't allow the merge yet ({status}): another branch rule, "
                         f"such as an unresolved review thread")
 
     with merge_queue() as q:  # held across the merge, so `remove` can't race it
         if not any(e["pr"] == pr and e["state"] == "queued" for e in q):
             return "removed", "removed from the queue"
-        res = run(["gh", "pr", "merge", str(pr), f"--{CONFIG['merge_method']}", "--match-head-commit", head],
-                  check=False)
+        if queued_base:  # the queue has its own merge method
+            res = run(["gh", "api", "graphql", "-f", f"id={on_github['id']}", "-f", f"head={head}",
+                       "-f", f"query={ENQUEUE}"], check=False)
+        else:
+            res = run(["gh", "pr", "merge", str(pr), f"--{CONFIG['merge_method']}", "--match-head-commit", head],
+                      check=False)
+    if queued_base and res.returncode == 0:
+        entry["enqueued"] = entry["in_queue"] = True
+        return "wait", "added to GitHub's merge queue"
+    if blocked:
+        return "wait", f"GitHub's merge queue doesn't accept it yet: {(res.stderr or res.stdout).strip()}"
     if pr_view(pr, "state")["state"] != "MERGED":
         why = (res.stderr or res.stdout).strip()
         entry["merge_failures"] = entry.get("merge_failures", 0) + 1
@@ -2122,6 +2257,16 @@ def merge_step(entry):
         delete_merged_branch(job)
         save(advance(sync(job), "merged"))
     return "merged", f"merged head {head[:7]}"
+
+
+def merged_on_github(entry, job):
+    """A PR that merged since the last look: by GitHub's queue, or by someone else."""
+    if job:
+        if entry.get("enqueued"):
+            delete_merged_branch(job)
+        if job["stage"] not in TERMINAL:
+            save(advance(sync(job), "merged"))
+    return "merged", "merged on GitHub"
 
 
 def cmd_mergeq_run():
@@ -2142,6 +2287,7 @@ def cmd_mergeq_run():
             return
         for entry in pending:
             pr = entry["pr"]
+            read_as = (pr, entry["added"], entry.get("approved_head"), "queued")
             try:
                 result, note = merge_step(entry)
                 errors.pop(pr, None)
@@ -2156,11 +2302,19 @@ def cmd_mergeq_run():
             hours = CONFIG["merge_wait_hours"]
             if result in {"wait", "orphan"} and time.time() - since.setdefault(pr, time.time()) > hours * 3600:
                 result, note = "stopped", f"gave up after {hours}h: {note}"
+            if result == "stopped" and entry.get("in_queue"):
+                note += f". It is still in GitHub's merge queue and may merge; `job mergeq remove {pr}` takes it out"
             if result != "removed":
                 entry["note"] = note
                 entry["state"] = result if result in {"merged", "stopped"} else "queued"
-                with merge_queue() as q:  # unless it was removed (or removed and re-added) meanwhile
-                    q[:] = [entry if (e["pr"], e["added"]) == (pr, entry["added"]) else e for e in q]
+                with merge_queue() as q:  # unless it was removed, re-added or approved again meanwhile
+                    same = [(e["pr"], e["added"], e.get("approved_head"), e["state"]) == read_as for e in q]
+                    q[:] = [entry if unchanged else e for e, unchanged in zip(q, same)]
+                if result == "stopped" and not any(same):
+                    result, note = "wait", "the queue entry changed meanwhile; looking again"
+            if result == "stopped" and entry.get("approved_head") and entry["issue"]:
+                # Nobody was asked to look at an auto-merge; now someone has to.
+                run(["gh", "issue", "edit", str(entry["issue"]), "--add-label", LABELS["needs_human"]], check=False)
             if shown.get(pr) != note:
                 print(f"PR #{pr}: {'wait' if result in {'parent', 'orphan'} else result}: {note}", flush=True)
                 shown[pr] = note
