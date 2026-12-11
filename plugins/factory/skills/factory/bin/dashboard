@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Serve one factory board for every repo on this machine.
+
+Usage:
+  dashboard            serve in the foreground (Ctrl-C to stop)
+  dashboard --ensure   start it in the background unless it's already running;
+                       print the current repo's board URL either way
+
+One server on `dashboard_port` (47100) serves every repo in the registry
+(~/.claude/factory/repos.json, filled in by init and every script run):
+  /                 the list of repos and their running jobs
+  /r/<repo>/        that repo's board (reads <repo>/.factory/jobs/)
+  /r/<repo>/merge.json  its merge queue, and whether a processor is running (read only)
+"""
+
+import fcntl
+import html
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from factory_env import DEFAULTS, HOME_STATE, SKILL, registered_repos  # noqa: E402
+
+MARKER = "X-Factory-Dashboard"
+PORT = int(DEFAULTS.get("dashboard_port", 47100))
+LIVE = {"issue-triage", "intake", "spec", "build", "gate", "review", "triage", "pr-triage", "approve", "merging"}
+MISSING = str(HOME_STATE / "__missing__")
+# The home page, in the board's colours (dashboard.html).
+INDEX_CSS = """
+body{margin:0 auto;max-width:40rem;padding:4.5rem 1rem 3rem;background:#14151b;color:#e4e5ea;
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+header{text-align:center;margin-bottom:2.5rem}
+.eyebrow{margin:0 0 .5rem;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;color:#5b6075}
+h1{margin:0 0 .4rem;font-size:28px;font-weight:600;letter-spacing:-.02em}
+header p:last-child{margin:0;color:#868ba0;font-size:15px}
+h2{margin:0 0 .6rem;font-size:12px;font-weight:500;color:#868ba0}
+ul{list-style:none;margin:0;padding:0;display:grid;gap:.5rem}
+li a{display:flex;align-items:center;gap:.9rem;padding:.85rem 1rem;background:#1a1c24;border:1px solid #2b2e3b;
+  border-radius:12px;color:inherit;text-decoration:none;transition:background .15s,border-color .15s,transform .15s}
+li a:hover{background:#252835;border-color:#434759;transform:translateY(-1px)}
+li a:focus-visible{outline:2px solid #8be9fd;outline-offset:2px}
+.icon{flex:none;width:38px;height:38px;border-radius:10px;display:grid;place-items:center;font-size:13px;font-weight:700;
+  color:var(--c);background:color-mix(in srgb,var(--c) 14%,transparent)}
+.name{flex:1;min-width:0}
+.name b{display:block;font-weight:600;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.name small{color:#868ba0;font-size:12px}
+.pill{flex:none;padding:.15rem .6rem;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap;
+  color:var(--c);background:color-mix(in srgb,var(--c) 14%,transparent)}
+.waiting{--c:#ff5555}
+.running{--c:#8be9fd}
+.go{color:#5b6075;font-size:18px}
+footer{margin-top:1.75rem;text-align:center;color:#5b6075;font-size:12px}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#868ba0}
+@media(max-width:30rem){.go,.icon{display:none}}
+"""
+# Project icon colours; red is left out because it means "waiting on you".
+ICON_COLOURS = ("#8be9fd", "#50fa7b", "#ffb86c", "#bd93f9", "#f1fa8c", "#ff79c6")
+
+
+def jobs_of(path):
+    jobs = []
+    for f in sorted((Path(path) / ".factory" / "jobs").glob("*/job.json")):
+        try:
+            jobs.append(json.loads(f.read_text()))
+        except ValueError:
+            pass
+    return jobs
+
+
+def processing(factory):
+    """True while a `job mergeq run` holds merge-processor.lock. Asks about the lock without
+    taking it: holding it even briefly would make a processor starting right then quit."""
+    try:
+        with open(factory / "merge-processor.lock", "rb") as f:
+            if sys.platform == "darwin":  # F_GETLK reports flock() locks here; the fields are struct flock
+                query = struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, 0)
+                return struct.unpack("qqihh", fcntl.fcntl(f, fcntl.F_GETLK, query))[3] != fcntl.F_UNLCK
+            inode = f":{os.fstat(f.fileno()).st_ino}"
+        return any("FLOCK" in line and line.split()[5].endswith(inode)
+                   for line in Path("/proc/locks").read_text().splitlines())
+    except OSError:
+        return False
+
+
+def github_url(path):
+    """The repo's GitHub page from its origin remote, or None."""
+    res = subprocess.run(["git", "-C", path, "remote", "get-url", "origin"], capture_output=True, text=True)
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", res.stdout.strip())
+    return f"https://github.com/{m[1]}" if m else None
+
+
+def merge_state(path):
+    factory = Path(path) / ".factory"
+    try:
+        queue = json.loads((factory / "merge-queue.json").read_text())
+    except FileNotFoundError:
+        queue = []
+    return {"queue": queue, "processing": processing(factory),
+            "repo_url": github_url(path) if queue else None}
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header(MARKER, "1")
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        path = unquote(self.path.split("?", 1)[0])
+        if path in {"/", "/index.html"}:
+            return self.index()
+        parts = path.split("/")
+        if len(parts) == 4 and parts[1] == "r" and parts[3] == "merge.json":
+            return self.merge(parts[2])
+        if len(parts) == 3 and parts[1] == "r":  # /r/<name> → /r/<name>/
+            self.send_response(301)
+            self.send_header("Location", path + "/")
+            self.end_headers()
+            return
+        super().do_GET()
+
+    def translate_path(self, path):
+        parts = unquote(path.split("?", 1)[0]).split("/", 3)  # ['', 'r', name, rest]
+        repos = registered_repos()
+        if len(parts) < 3 or parts[1] != "r" or parts[2] not in repos:
+            return MISSING
+        rest = parts[3] if len(parts) > 3 else ""
+        if rest in {"", "dashboard.html"}:
+            return str(SKILL / "dashboard.html")
+        jobs = (Path(repos[parts[2]]) / ".factory" / "jobs").resolve()
+        target = (Path(repos[parts[2]]) / ".factory" / rest).resolve()
+        # Only job state is served: never config, checks, notes or worktrees.
+        if target != jobs and jobs not in target.parents:
+            return MISSING
+        return str(target)
+
+    def merge(self, name):
+        repos = registered_repos()
+        if name not in repos:
+            return self.send_error(404)
+        try:
+            body = json.dumps(merge_state(repos[name])).encode()
+        except (OSError, ValueError) as e:
+            return self.send_error(500, f"can't read the merge queue: {type(e).__name__}")
+        self.reply("application/json", body)
+
+    def reply(self, content_type, body):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def index(self):
+        repos = []
+        for name, path in registered_repos().items():
+            stages = [j["stage"] for j in jobs_of(path)]
+            repos.append({"name": name, "path": path,
+                          "waiting": sum(s in {"needs-human", "awaiting-approval"} for s in stages),
+                          "running": sum(s in LIVE for s in stages),
+                          "blocked": stages.count("blocked"),
+                          "merged": stages.count("merged")})
+        # What needs you first, then what is running.
+        repos.sort(key=lambda r: (-r["waiting"], -r["running"], r["name"]))
+        rows = []
+        for r in repos:
+            words = [w for w in re.split(r"[-_. ]+", r["name"]) if w] or ["?"]
+            initials = (words[0][0] + (words[-1][0] if len(words) > 1 else "")).upper()
+            colour = ICON_COLOURS[sum(map(ord, r["name"])) % len(ICON_COLOURS)]
+            history = [f'{r[k]} {k}' for k in ("merged", "blocked") if r[k]]
+            pills = "".join(f'<span class="pill {k}">{r[k]} {k}</span>' for k in ("waiting", "running") if r[k])
+            rows.append(f'<li><a href="/r/{html.escape(r["name"])}/" title="{html.escape(r["path"])}">'
+                        f'<span class="icon" style="--c:{colour}">{html.escape(initials)}</span>'
+                        f'<span class="name"><b>{html.escape(r["name"])}</b>'
+                        f'<small>{" · ".join(history) or "Nothing merged yet"}</small></span>'
+                        f'{pills}<span class="go">›</span></a></li>')
+        waiting = sum(r["waiting"] for r in repos)
+        running = sum(r["running"] for r in repos)
+        if not repos:
+            summary = "No projects yet."
+        elif waiting:
+            summary = f'{waiting} {"job is" if waiting == 1 else "jobs are"} waiting on you, {running} running.'
+        else:
+            summary = f'Nothing is waiting on you. {running} running.'
+        projects = f'<h2>Projects</h2><ul>{"".join(rows)}</ul>' if rows else ""
+        body = ("<!doctype html><meta charset=utf-8>"
+                '<meta name=viewport content="width=device-width,initial-scale=1"><title>Factory</title>'
+                f"<style>{INDEX_CSS}</style>"
+                '<header><p class="eyebrow">Software factory</p><h1>Welcome back</h1>'
+                f"<p>{summary}</p></header>{projects}"
+                "<footer>To add a project, run <code>/factory init</code> inside its repository.</footer>").encode()
+        self.reply("text/html; charset=utf-8", body)
+
+
+def running():
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=1) as res:
+            return res.headers.get(MARKER) == "1"
+    except OSError:
+        return False
+
+
+def main(argv):
+    if argv == ["--ensure"]:
+        from factory_env import REPO, load_config, repo_name
+        load_config()  # registers this repo
+        if not running():
+            HOME_STATE.mkdir(parents=True, exist_ok=True)
+            log = open(HOME_STATE / "dashboard.log", "a")
+            subprocess.Popen([sys.executable, __file__], stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                             cwd=str(REPO), start_new_session=True)
+            for _ in range(30):
+                if running():
+                    break
+                time.sleep(0.1)
+            else:
+                sys.exit(f"dashboard: didn't start on port {PORT}; see {HOME_STATE / 'dashboard.log'}")
+        print(f"http://localhost:{PORT}/r/{repo_name()}/")
+        return
+    if argv:
+        sys.exit(__doc__.strip())
+    with ThreadingHTTPServer(("127.0.0.1", PORT), Handler) as server:
+        print(f"factory dashboard: http://localhost:{PORT}/  (Ctrl-C to stop)", flush=True)
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Set up the factory in the repo the current directory is in.
+
+Usage: init
+
+Creates <repo>/.factory/ (config.json, checks.sh, notes/), hides it from git
+through .git/info/exclude (nothing is committed), and creates the factory's
+GitHub labels. Safe to run again: it never overwrites an existing file.
+"""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from factory_env import FACTORY, REPO, SKILL, load_config, registered_repos, resolve_base  # noqa: E402
+
+LABELS = [
+    ("queue", "5319E7", "Build this with the software factory"),
+    ("needs_info", "FBCA04", "The factory asked the author a question"),
+    ("needs_human", "D93F0B", "The factory needs a human decision on the PR"),
+    ("needs_triage", "C5DEF5", "The factory triages and verifies this first, then waits for approval"),
+    ("blocked", "BFD4F2", "The factory parked this until another issue is done"),
+]
+
+
+def free_port_base(defaults):
+    """The lowest 1000-port range no other factory repo on this machine uses, from ports.base."""
+    used = set()
+    for path in registered_repos().values():
+        try:
+            used.add(json.loads((Path(path) / ".factory" / "config.json").read_text())
+                     .get("ports", {}).get("base", defaults["ports"]["base"]))
+        except (OSError, ValueError):
+            pass
+    base = defaults["ports"]["base"]
+    while base in used:
+        base += 1000
+    return base
+
+
+def main():
+    defaults = load_config(require_init=False)
+    (FACTORY / "notes").mkdir(parents=True, exist_ok=True)
+    config = FACTORY / "config.json"
+    if not config.exists():
+        config.write_text(json.dumps({
+            "base_branch": resolve_base(defaults),
+            "ports": {"base": free_port_base(defaults), "step": defaults["ports"]["step"]},
+            "auto_merge": False,
+            "pr_reviewers": [],
+            "assignees": [],
+        }, indent=2) + "\n")
+        print(f"wrote {config}")
+    checks = FACTORY / "checks.sh"
+    if not checks.exists():
+        checks.write_text((SKILL / "checks.sh.template").read_text())
+        checks.chmod(0o755)
+        print(f"wrote {checks} (placeholder: fill in the repo's checks)")
+    exclude = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                  cwd=REPO, capture_output=True, text=True, check=True).stdout.strip()) / "info" / "exclude"
+    exclude.parent.mkdir(exist_ok=True)
+    lines = exclude.read_text().splitlines() if exclude.exists() else []
+    if "/.factory/" not in lines:
+        exclude.write_text("\n".join(lines + ["/.factory/"]) + "\n")
+        print(f"added /.factory/ to {exclude}")
+    cfg = load_config()
+    for key, color, description in LABELS:
+        name = cfg["labels"].get(key)
+        if not name:
+            continue
+        res = subprocess.run(["gh", "label", "create", name, "--color", color, "--description", description],
+                             cwd=REPO, capture_output=True, text=True)
+        print(f"label {name}: " + ("created" if res.returncode == 0 else res.stderr.strip()))
+    print(f"base branch {cfg['base_branch']}, auto_merge {cfg.get('auto_merge')}, "
+          f"pr_reviewers {cfg.get('pr_reviewers') or 'none'}, assignees {cfg.get('assignees') or 'anyone'}, "
+          f"labels {', '.join(v for v in cfg['labels'].values() if v)}, job ports from {cfg['ports']['base']}")
+
+
+if __name__ == "__main__":
+    main()

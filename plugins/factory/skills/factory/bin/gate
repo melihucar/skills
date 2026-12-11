@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""The deterministic gate: does the job's branch pass the repo's checks?
+
+Usage:
+  gate <job-id>            write round-N/checks.md; exit 0 on PASS, 1 on FAIL
+  gate <job-id> --merge    same, as round-N/merge-checks.md (job merge runs it)
+  gate --hook              builder SubagentStop hook: run the checks once, exit 2 on failure
+
+The gate runs the main checkout's .factory/checks.sh inside the job's worktree,
+so a branch can't change the checks it is judged by. When the job's PR head is
+the commit being gated, it then waits for the PR's GitHub checks on that commit
+(config `ci_wait_minutes`, default 30) and fails if any of them failed, quoting
+the end of each failing job's log, so a red CI goes back to the builder like a
+red checks.sh. Checks still running when the wait ends are noted, not failed. It also fails when the
+branch modifies or deletes a file matching config.json `protected_paths`
+(fnmatch patterns, where `*` also matches `/`). Adding new files is fine.
+"""
+
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from factory_env import CHECKS, FACTORY, load_config  # noqa: E402
+
+CONFIG = load_config()
+TAIL = 80
+
+
+def die(msg):
+    print(f"gate: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def git(worktree, *args):
+    res = subprocess.run(["git", *args], cwd=worktree, capture_output=True, text=True)
+    if res.returncode != 0:
+        die(f"`git {' '.join(args)}` failed: {res.stderr.strip()}")
+    return res.stdout
+
+
+def protected_changes(worktree, base):
+    """Existing files under protected_paths that the branch modified or deleted."""
+    diff = git(worktree, "diff", "--name-status", f"origin/{base}...HEAD")
+    hits = []
+    for line in diff.splitlines():
+        status, *paths = line.split("\t")
+        if status.startswith("A"):
+            continue
+        old = paths[0]  # for renames and copies, the original path
+        if any(fnmatch.fnmatch(old, pattern) for pattern in CONFIG["protected_paths"]):
+            hits.append(f"{status[0]} {old}")
+    return hits
+
+
+STEP = re.compile(r"^==> (.+)$")
+LIVE_FILE = "gate-live.json"
+TYPICAL = FACTORY / "cache" / "gate" / "typical.json"
+
+
+def typical_seconds():
+    """How long the last full checks.sh run took on this repo, to show progress against; None before any."""
+    try:
+        return json.loads(TYPICAL.read_text()).get("seconds")
+    except (OSError, ValueError):
+        return None
+
+
+def write_live(job_id, live):
+    """jobs/<id>/gate-live.json: what the gate is doing right now, for the dashboard. Written whole, then renamed."""
+    if not job_id:
+        return
+    path = FACTORY / "jobs" / job_id / LIVE_FILE
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(live) + "\n")
+    tmp.replace(path)
+
+
+def clear_live(job_id):
+    if job_id:
+        (FACTORY / "jobs" / job_id / LIVE_FILE).unlink(missing_ok=True)
+
+
+def run_checks(worktree, base=None, job_id=None, live=None):
+    """Run checks.sh, streaming its output. While it runs, jobs/<id>/gate-live.json says which step it is on:
+    the last `==> <step>` line checks.sh printed (have checks.sh print one before each step), or its last
+    output line when it prints no steps, with every finished step's time."""
+    start = time.monotonic()
+    started_at = time.time()
+    env = dict(os.environ, FACTORY_BASE=base or CONFIG["base_branch"])
+    live = dict(live or {}, phase="checks", started=started_at, typical_seconds=typical_seconds(),
+                step=None, step_started=started_at, steps=[], last_line=None)
+    proc = subprocess.Popen(["bash", str(CHECKS)], cwd=worktree, env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1)
+    lines = []
+    last_write = 0.0
+    write_live(job_id, live)
+    for line in proc.stdout:
+        lines.append(line)
+        text = ANSI.sub("", line).rstrip()
+        now = time.time()
+        m = STEP.match(text)
+        if m:
+            if live["step"]:
+                live["steps"].append({"name": live["step"], "seconds": int(now - live["step_started"])})
+            live["step"], live["step_started"] = m.group(1).strip(), now
+            last_write = 0.0
+        elif text.strip():
+            live["last_line"] = text.strip()[:200]
+        if now - last_write >= 2:
+            write_live(job_id, live)
+            last_write = now
+    code = proc.wait()
+    seconds = int(time.monotonic() - start)
+    if code == 0:
+        TYPICAL.parent.mkdir(parents=True, exist_ok=True)
+        TYPICAL.write_text(json.dumps({"seconds": seconds}) + "\n")
+    return code, "".join(lines), seconds
+
+
+CACHE = FACTORY / "cache" / "gate"
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def gh_json(*args):
+    res = subprocess.run(["gh", *args], cwd=FACTORY.parent, capture_output=True, text=True)
+    return json.loads(res.stdout) if res.returncode == 0 and res.stdout.strip() else None
+
+
+def failed_log_tail(link, lines=40):
+    """The lines before the first `##[error]` of a failed Actions job, or its last lines."""
+    m = re.search(r"/actions/runs/\d+/job/(\d+)", link or "")
+    if not m:
+        return ""
+    res = subprocess.run(["gh", "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{m.group(1)}/logs",
+                          "--allow-escape-sequences"], cwd=FACTORY.parent, capture_output=True, text=True)
+    if res.returncode != 0:
+        return ""
+    log = [re.sub(r"^\S+Z ", "", ANSI.sub("", l)) for l in res.stdout.splitlines()]
+    end = next((i for i, l in enumerate(log) if l.startswith("##[error]")), len(log) - 1)
+    return "\n".join(log[max(0, end - lines):end + 1])
+
+
+def ci_checks(job, commit):
+    """(failures, notes) for the PR's GitHub checks on `commit`; waits while they run."""
+    if CONFIG.get("github_ci", True) is False:
+        return [], ["GitHub CI: not checked (`github_ci: false` in config); checks.sh is the only gate"]
+    pr = job.get("pr")
+    if not pr:
+        found = gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number") or []
+        pr = found[0]["number"] if len(found) == 1 else None
+    if not pr:
+        return [], ["GitHub CI: not checked, the job has no PR yet"]
+    head = (gh_json("pr", "view", str(pr), "--json", "headRefOid") or {}).get("headRefOid")
+    if head != commit:
+        return [], [f"GitHub CI: not checked, PR #{pr}'s head is {(head or '?')[:7]}, not this commit"]
+    start = time.monotonic()
+    deadline = start + 60 * CONFIG.get("ci_wait_minutes", 30)
+    while True:
+        checks = gh_json("pr", "checks", str(pr), "--json", "name,bucket,link") or []
+        pending = [c for c in checks if c["bucket"] == "pending"]
+        # After a push GitHub can take several minutes to register the new commit's
+        # checks: an empty list is "not started yet", not "all passed". A PR that
+        # conflicts with its base never starts pull_request workflows, so stop then.
+        if not checks and (gh_json("pr", "view", str(pr), "--json", "mergeable") or {}).get("mergeable") == "CONFLICTING":
+            return [], [f"GitHub CI on PR #{pr}: not started, the PR conflicts with its base"]
+        registering = not checks
+        if (not pending and not registering) or time.monotonic() > deadline:
+            break
+        time.sleep(30)
+    if not checks:
+        return [], [f"GitHub CI on PR #{pr}: no checks reported for this commit after {CONFIG.get('ci_wait_minutes', 30)} min"]
+    failed = [c for c in checks if c["bucket"] == "fail"]
+    notes = [f"GitHub CI on PR #{pr}: {len(checks) - len(failed) - len(pending)} passed or skipped, "
+             f"{len(failed)} failed, {len(pending)} still running"
+             + (f" after {CONFIG.get('ci_wait_minutes', 30)} min ({', '.join(c['name'] for c in pending)})" if pending else "")]
+    failures = [f"### {c['name']}\n{c['link']}\n\n```\n{failed_log_tail(c['link'])}\n```" for c in failed]
+    return failures, notes
+
+
+def cache_key(worktree):
+    """The committed tree plus the checks that judge it; None when the worktree has local changes."""
+    if git(worktree, "status", "--porcelain").strip():
+        return None
+    tree = git(worktree, "rev-parse", "HEAD^{tree}").strip()
+    checks = hashlib.sha256(CHECKS.read_bytes()).hexdigest()[:16]
+    return f"{tree}-{checks}"
+
+
+def cached_pass(key):
+    """A passing run of exactly this tree under exactly these checks, if the gate already saw one."""
+    entry = CACHE / f"{key}.json" if key else None
+    return json.loads(entry.read_text()) if entry and entry.exists() else None
+
+
+def remember_pass(key, commit, seconds, log):
+    if key:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        (CACHE / f"{key}.log").write_text(log)
+        (CACHE / f"{key}.json").write_text(json.dumps({"commit": commit, "seconds": seconds}) + "\n")
+
+
+def gate(job_id, merge):
+    job = json.loads((FACTORY / "jobs" / job_id / "job.json").read_text())
+    gate_started = time.time()
+    worktree = job["worktree"]
+    if job["round"] < 1:
+        die(f"{job_id} hasn't started a build round")
+    round_dir = FACTORY / "jobs" / job_id / f"round-{job['round']}"
+    commit = git(worktree, "rev-parse", "HEAD").strip()
+    protected = protected_changes(worktree, job.get("base") or CONFIG["base_branch"])
+    key = cache_key(worktree)
+    hit = cached_pass(key)
+    if hit:
+        # Same files, same checks: the result can't differ, so don't spend another full run on it.
+        code, seconds = 0, 0
+        log = (CACHE / f"{key}.log").read_text()
+        reused = f"reused the passing run of commit {hit['commit'][:7]} ({hit['seconds']}s): identical tree and checks.sh"
+    else:
+        live = {"kind": "merge-checks" if merge else "checks", "round": job["round"], "commit": commit[:7]}
+        try:
+            code, log, seconds = run_checks(worktree, job.get("base"), job_id, live)
+            reused = None
+            if code == 0:
+                remember_pass(key, commit, seconds, log)
+            # The merge gate runs on a commit not pushed yet, so it has no CI of its own.
+            if code == 0 and not protected and not merge:
+                write_live(job_id, dict(live, phase="ci", started=time.time(), step="waiting for GitHub CI",
+                                        step_started=time.time(), steps=[], typical_seconds=None, last_line=None))
+            ci_failures, ci_notes = ci_checks(job, commit) if code == 0 and not protected and not merge else ([], [])
+        finally:
+            clear_live(job_id)
+    if hit:
+        ci_failures, ci_notes = ci_checks(job, commit) if code == 0 and not protected and not merge else ([], [])
+    verdict = "PASS" if code == 0 and not protected and not ci_failures else "FAIL"
+    name = "merge-checks" if merge else "checks"
+    (round_dir / f"{name}.log").write_text(log)
+    tail = "\n".join(log.rstrip().splitlines()[-TAIL:])
+    summary = [
+        reused or f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s",
+        f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
+        *ci_notes,
+        f"Commit {commit[:7]}" + (f", synced with the latest {job.get('base') or CONFIG['base_branch']} before merging" if merge else ""),
+    ]
+    (round_dir / f"{name}.md").write_text(
+        f"GATE: {verdict}\nCOMMIT: {commit}\n\n"
+        "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
+        "## Protected paths\n"
+        + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
+        + (("\n\n## GitHub CI failures\nThese checks failed on GitHub for this commit; fix them like a "
+             "checks.sh failure.\n\n" + "\n\n".join(ci_failures)) if ci_failures else "")
+        + f"\n\n## checks.sh\nExit {code} in {seconds}s. Last {TAIL} lines of {name}.log:\n\n```\n{tail}\n```\n"
+    )
+    # The job's active time counts this run, CI wait included (see `job` active_seconds).
+    with open(FACTORY / "jobs" / job_id / "gate-runs.jsonl", "a") as f:
+        f.write(json.dumps({"file": f"round-{job['round']}/{name}.md", "start": gate_started, "end": time.time()}) + "\n")
+    print(f"GATE: {verdict} ({job_id} round {job['round']}, "
+          + (reused or f"checks.sh exit {code} in {seconds}s")
+          + (f", protected paths changed: {', '.join(protected)}" if protected else "")
+          + (f", GitHub CI failed: {len(ci_failures)} check(s)" if ci_failures else "") + ")")
+    sys.exit(0 if verdict == "PASS" else 1)
+
+
+def hook():
+    event = json.load(sys.stdin)
+    if event.get("stop_hook_active"):
+        sys.exit(0)  # one nudge per stop; the gate decides
+    with open(Path(event["agent_transcript_path"]).expanduser()) as f:
+        content = json.loads(f.readline())["message"]["content"]
+    prompt = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
+    job_id = prompt.split("Job: ", 1)[1].split(".", 1)[0]
+    job = json.loads((FACTORY / "jobs" / job_id / "job.json").read_text())
+    try:
+        code, log, _ = run_checks(job["worktree"], job.get("base"), job_id,
+                                  {"kind": "builder-checks", "round": job["round"], "commit": None})
+    finally:
+        clear_live(job_id)
+    if code != 0:
+        tail = "\n".join(log.rstrip().splitlines()[-40:])
+        print(f".factory/checks.sh fails in your worktree (exit {code}). The gate will reject this "
+              f"build. Fix it, or write STATUS: BLOCKED in build.md if you can't.\n\n{tail}",
+              file=sys.stderr)
+        sys.exit(2)
+
+
+def main(argv):
+    if argv == ["--hook"]:
+        hook()
+    elif len(argv) == 1 and not argv[0].startswith("-"):
+        gate(argv[0], merge=False)
+    elif len(argv) == 2 and argv[1] == "--merge":
+        gate(argv[0], merge=True)
+    else:
+        die(__doc__.strip())
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

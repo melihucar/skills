@@ -1,103 +1,100 @@
 # Skills
 
-Agent skills for auditing and maintaining codebases. Each skill is a folder
-with a `SKILL.md`, in the [Agent Skills](https://agentskills.io) format, so it
-works in Claude Code, the Claude apps and other agents that read that format.
+**Agent skills for shipping software: build it, understand it, keep it clean.**
 
-| Skill | What it does |
-|---|---|
-| [`slop-hunt`](skills/slop-hunt/SKILL.md) | Audits a repository, a path or a branch's diff for slop and reports findings ranked by harm and certainty. |
+[![Claude Code plugins](https://img.shields.io/badge/Claude_Code-plugin_marketplace-d97757)](#install)
+[![Agent Skills](https://img.shields.io/badge/format-Agent_Skills-blue)](https://agentskills.io)
+[![License](https://img.shields.io/badge/license-MIT_%2F_GPL--3.0-lightgrey)](#license)
+
+| | Skill | What it does |
+|---|---|---|
+| 🏭 | [**factory**](plugins/factory/README.md) | Label a GitHub issue, get a reviewed pull request. |
+| 🧭 | [**walk-prs**](skills/walk-prs/README.md) | Go through your open PRs one at a time until you understand them well enough to merge. |
+| 🔍 | [**slop-hunt**](skills/slop-hunt/README.md) | Find the low-value code careless or AI-assisted work leaves behind, ranked by harm. |
+
+The three fit together: **factory** writes the pull requests, **walk-prs** helps
+you decide on them, and **slop-hunt** keeps the codebase from rotting.
 
 ## Install
 
-**Claude Code, as a plugin:**
+In Claude Code, add the marketplace once:
 
 ```
 /plugin marketplace add melihucar/skills
+```
+
+Then install what you want:
+
+```
+/plugin install factory@melihucar-skills
+/plugin install walk-prs@melihucar-skills
 /plugin install slop-hunt@melihucar-skills
 ```
 
-**Claude Code, by hand:** copy the skill folder into your personal or project
-skills directory.
+<details>
+<summary>Install by hand, or use with another agent</summary>
+
+`walk-prs` and `slop-hunt` are plain
+[Agent Skills](https://agentskills.io): copy the folder wherever your agent
+loads skills from.
 
 ```bash
 git clone https://github.com/melihucar/skills.git
-cp -R skills/skills/slop-hunt ~/.claude/skills/
+cp -R skills/skills/walk-prs skills/skills/slop-hunt ~/.claude/skills/
 ```
 
-**Other agents:** copy `skills/slop-hunt` wherever your agent loads skills
-from. The skill works best when the agent can start subagents; without them it
-runs every pass itself, which takes longer.
+`factory` is for Claude Code only, and has agents to copy too:
+[see its install notes](plugins/factory/README.md#install).
 
-## slop-hunt
+</details>
 
-Slop is code and documentation that costs more to keep than it is worth: it
-looks like work, passes a glance, and leaves the repo harder to trust. Copied
-helpers, swallowed errors, silenced type checks, invented APIs, dead code,
-narrating comments, tests that cannot fail, docs that say something the code
-does not do.
+## 🏭 factory
 
-`slop-hunt` finds it, proves it and ranks it. It judges every finding against
-the repository's own conventions rather than a fixed list of bad tokens, so it
-works in any language or framework, and it never claims that code "was written
-by AI". Code a person wrote sloppily counts the same.
+A software factory for your GitHub issues. Intake decides whether an issue is
+worth building, a spec is written, a builder implements it in its own worktree,
+your tests run, AI reviewers look at it, and you get a pull request to merge.
 
-### Usage
-
-Ask for it in plain words ("hunt for slop in this repo", "deslop the API
-folder") or call it directly. Installed as a plugin, the command is
-`/slop-hunt:slop-hunt`.
+![The factory board: jobs move from triage through build and review to done](plugins/factory/assets/board.png)
 
 ```
-/slop-hunt                     # whole repository, standard depth
-/slop-hunt src/billing         # one path
-/slop-hunt --diff              # only what this branch changes against main
-/slop-hunt --fast              # cheap first pass
-/slop-hunt --deep              # exhaustive backlog; costs several times more
-/slop-hunt --only 3,8          # only some categories, by number or name
-/slop-hunt --fix               # apply the safe fixes after reporting
+/factory init      # once per repository
+/factory run       # work through every issue labelled `factory`
 ```
 
-### How it works
+It runs commands on your machine and spends real tokens, so read
+[**its README**](plugins/factory/README.md) first. It is a modified version of
+[ZazenCodes' Software Factory](https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2)
+by Alexander Galea.
 
-1. **Learn the repo:** languages, tooling, the repo's own rules, and the house
-   style of its oldest code. Every later judgement is made against that.
-2. **Sweep:** run the repo's own linters and checkers, build a duplication
-   index with [`scripts/dup-index.sh`](skills/slop-hunt/scripts/dup-index.sh)
-   (POSIX sh, grep and awk; read-only), and search for the signals in the
-   [catalogue](skills/slop-hunt/references/catalog.md). This produces leads.
-3. **Read:** scouts on three model tiers turn leads into findings. Fast models
-   take the high-volume categories, strong models the ones that need judgement,
-   and one long-context scout holds the whole map for duplication and
-   docs-versus-code. Each finding is checked against the usual false-positive
-   causes and graded by harm (misleading, costly, noisy) and certainty
-   (confirmed, probable, suspected).
-4. **Report:** a verdict, hot spots, findings worst first, counts by category,
-   what came back clean, and rules that would stop the worst patterns
-   recurring.
+## 🧭 walk-prs
 
-The skill is read-only by default. It writes nothing into the repository,
-creates GitHub issues only after showing you the full list and getting a yes,
-and with `--fix` applies only changes that cannot alter behaviour. Merging
-duplicates or changing error handling is listed as planned work, not done
-quietly.
+For when pull requests pile up faster than you can understand them.
 
-### Requirements
+```
+/walk-prs
+```
 
-- An agent that can read files and run shell commands.
-- `git`, a POSIX shell, `grep` and `awk` for the duplication index.
-- Optional: a subagent tool (the Agent tool in Claude Code) for the parallel
-  scouts, and the `gh` CLI for turning findings into issues.
+For each PR you get: what changes in plain words, a diagram of what it touches,
+the decisions that would be expensive to undo, the risk, a recommendation and
+one question. Argue with it as long as you like. It merges only when you say yes
+to that PR. [**Read more →**](skills/walk-prs/README.md)
 
-### Limits
+## 🔍 slop-hunt
 
-- The duplication index finds function definitions by keyword (`function`,
-  `def`, `fn`, `func`, `fun`, `sub`), by access modifier (`public`, `private`,
-  …) and by JavaScript bindings. Methods in C-like languages declared without a
-  modifier are not indexed; the scouts still read them.
-- A `--deep` run on a large repository can start dozens of subagents. The skill
-  states the count and asks before going past twelve.
+Copied helpers, swallowed errors, silenced type checks, invented APIs, tests that
+cannot fail, docs that say something the code does not do. `slop-hunt` finds it,
+proves it and ranks it, judged against your repository's own conventions.
+
+```
+/slop-hunt              # the whole repository
+/slop-hunt --diff       # only what this branch changes
+```
+
+It reads and reports; it fixes only when you ask.
+[**Read more →**](skills/slop-hunt/README.md)
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE), except `factory` (everything under `plugins/factory/`), which is
+[GPL-3.0](plugins/factory/LICENSE) because it is a modified version of GPL-3.0
+code.

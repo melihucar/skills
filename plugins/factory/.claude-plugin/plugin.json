@@ -1,0 +1,7 @@
+{
+  "name": "factory",
+  "description": "Turns labelled GitHub issues into reviewed pull requests: intake, spec, build, checks, AI review, triage and approval.",
+  "author": { "name": "Melih Uçar" },
+  "license": "GPL-3.0-only",
+  "repository": "https://github.com/melihucar/skills"
+}

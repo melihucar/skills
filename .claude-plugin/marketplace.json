@@ -2,10 +2,22 @@
   "name": "melihucar-skills",
   "owner": { "name": "Melih Uçar" },
   "metadata": {
-    "description": "Agent skills for auditing and maintaining codebases.",
-    "version": "1.0.0"
+    "description": "Agent skills for building, reviewing and maintaining codebases.",
+    "version": "1.1.0"
   },
   "plugins": [
+    {
+      "name": "factory",
+      "description": "Turns labelled GitHub issues into reviewed pull requests: intake, spec, build, checks, AI review, triage and approval.",
+      "source": "./plugins/factory"
+    },
+    {
+      "name": "walk-prs",
+      "description": "Go through your open pull requests one at a time: understand what was built, question it, decide and merge.",
+      "source": "./",
+      "strict": false,
+      "skills": ["./skills/walk-prs"]
+    },
     {
       "name": "slop-hunt",
       "description": "Audit a repository, path or branch diff for slop and report findings ranked by harm and certainty.",
