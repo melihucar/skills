@@ -27,6 +27,7 @@ Then start item 1. Small steps; don't dump all PRs at once.
 - PR body, linked issue, reviews (including nits and change requests), whether a human or a bot reviewed, current checks.
 - The diff itself, against the PR's actual base (the parent branch if stacked). The file list and description are not enough to explain what was built.
 - The repo's architecture or design doc for the area touched, if there is one.
+- The issue the PR closes or is part of (`Closes #N`, `Part of …#N`), its acceptance criteria, its comments, and the parent story or epic above it, with *its* acceptance criteria. If a factory or spec file exists for the job, its assumptions and how it differs from the intake.
 
 If the diff is too large to read in one pass, have subagents read it by area and return components and connections with `file:line`. Say which areas nobody read.
 
@@ -40,9 +41,10 @@ In this order:
 4. **How it's built**: the diagrams the diff calls for (next table), then a table with one row per responsibility, not per file: name, what it owns, new or changed. At most 7 rows.
 5. **Decisions baked in**: the 2–4 choices that would be expensive to undo. For each: what was chosen, what it rules out, why.
 6. **Risk**: what changes for existing users, data and clients; manual deploy steps; whether it can be rolled back.
-7. **Proof**: what the tests cover, and the most important thing they don't.
-8. **Needs your attention**: only what the user must judge. Include anything they asked earlier to be reminded of, and anything outside the PR's stated scope.
-9. **One question** (merge? look closer? change something?), then wait.
+7. **Acceptance criteria**: a list, one row per criterion, from the linked issue and then, separately, from its parent story or epic. Each row says met, partly or not met, with the evidence (test name or `file:line`) and which kind of evidence it is (read, CI, ran). Then three short lists: criteria the PR does not touch because they belong to a later slice (name the slice), places where the issue and the parent story disagree, and where the diff or its spec departs from the issue (with the stated reason, or "not stated"). No linked issue: say so in one line.
+8. **Proof**: what the tests cover, and the most important thing they don't.
+9. **Needs your attention**: only what the user must judge. Include anything they asked earlier to be reminded of, and anything outside the PR's stated scope.
+10. **One question** (merge? look closer? change something?), then wait.
 
 ### What the diff calls for
 
@@ -57,9 +59,9 @@ In this order:
 
 | PR | Brief |
 |---|---|
-| No row above applies and it's a handful of files | Parts 1, 2, 3, 6 and 9, plus 8 if there is something. About ten lines. |
+| No row above applies and it's a handful of files | Parts 1, 2, 3, 6, 7 (one line per criterion) and 10, plus 9 if there is something. About ten lines. |
 | Fits in one screen or two | All parts. At most two diagrams; offer the rest. |
-| Too big for that | All parts, with a map as part 4: 3–6 areas, one line each, where the design lives versus what is mechanical ("the design is in a handful of the files"), one diagram of how the areas connect, and the schema diagram if the schema changed. Every merge blocker appears. Part 9 asks which area to open. |
+| Too big for that | All parts, with a map as part 4: 3–6 areas, one line each, where the design lives versus what is mechanical ("the design is in a handful of the files"), one diagram of how the areas connect, and the schema diagram if the schema changed. Every merge blocker appears. Part 10 asks which area to open. |
 
 No file-by-file tour and no pasted diffs unless asked. Offer to open the riskiest file together.
 
@@ -197,6 +199,7 @@ If the repo uses an automated build pipeline for its PRs (for example a `factory
 | Summarising every PR in one message | One PR, one question |
 | A status report that never shows what was built | The diff decides which diagrams are in the brief |
 | Opening with class names | Behaviour first, code names in "How it's built" |
+| Judging a PR only against its own description | Check it against the linked issue's and the parent story's acceptance criteria, and list where those two disagree |
 | Several questions at the end | One, clearly separated |
 | Guessing how the system behaves | Read it, or say it's unverified |
 | Merging the next PR because the last one was approved | Ask again |
